@@ -164,6 +164,8 @@ jobs:
           "EXE=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Run the installed app, and prove it plays
+        id: installed
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -181,7 +183,10 @@ jobs:
           $app = Start-Process -FilePath $env:EXE -ArgumentList "`"$PWD\samples\first.mp4`"" -PassThru
           Start-Sleep -Seconds 20
           Save-Desktop 'desktop-playing'
-          if ($app.HasExited) { throw "The app exited with code $($app.ExitCode)" }
+          if ($app.HasExited) {
+            Get-Content $log -ErrorAction SilentlyContinue | Select-String '"event":"unhandled"' | ForEach-Object { Write-Host $_ }
+            throw "The app exited with code $($app.ExitCode)"
+          }
 
           function Read-Status {
             foreach ($attempt in 1..5) {
@@ -214,6 +219,8 @@ jobs:
           Get-Content "$env:APPDATA\$env:APP_NAME\library.json" -ErrorAction SilentlyContinue | Out-File "$env:EVIDENCE\library.json"
 
       - name: The installed app plays a file from the network share
+        id: share
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -225,7 +232,10 @@ jobs:
           $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
           [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
           $bitmap.Save("$env:EVIDENCE\desktop-share.png", [System.Drawing.Imaging.ImageFormat]::Png)
-          if ($app.HasExited) { throw "The app exited with code $($app.ExitCode)" }
+          if ($app.HasExited) {
+            Get-Content $log -ErrorAction SilentlyContinue | Select-String '"event":"unhandled"' | ForEach-Object { Write-Host $_ }
+            throw "The app exited with code $($app.ExitCode)"
+          }
           $clock = @(Get-Content $log | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'clock' })
           if ($clock.Count -lt 3) { throw 'Playback from the share did not start' }
           Write-Host "From the share: time-pos went from $($clock[0].position) to $($clock[-1].position), frames $($clock[-1].frames)"
@@ -235,6 +245,8 @@ jobs:
           if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
 
       - name: Every screen in light, dark and high contrast, at twice the text size in French and German, and with the optional parts off
+        id: screens
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-Type -TypeDefinition @'
@@ -288,6 +300,10 @@ jobs:
             Set-TextScale 100
             Remove-Item Env:JAYPLAY_FEATURES_OFF -ErrorAction SilentlyContinue
 
+            Get-Content $env:JAYPLAY_STATUS_LOG -ErrorAction SilentlyContinue | Select-String '"event":"unhandled"' | ForEach-Object {
+              $problems += "$($run.Name): unhandled: $(($_.Line | ConvertFrom-Json).detail.Split([char]10)[0..3] -join ' ')"
+            }
+            if ($app.HasExited -and $null -ne $app.ExitCode -and $app.ExitCode -ne 0) { $problems += "$($run.Name): the app exited with code $($app.ExitCode)" }
             if (-not (Test-Path $env:JAYPLAY_TEST_OUT)) { $problems += "$($run.Name): the script wrote nothing"; continue }
             $lines = @(Get-Content $env:JAYPLAY_TEST_OUT | ForEach-Object { $_ | ConvertFrom-Json })
             $lines | Where-Object { $_.error } | ForEach-Object { $problems += "$($run.Name): $($_.cmd): $($_.error)" }
@@ -331,10 +347,12 @@ jobs:
           $proc = Start-Process -FilePath $uninstaller.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           Write-Host "Uninstaller exit code: $($proc.ExitCode)"
 
-      - name: The engine check must have passed
-        if: steps.engine.outcome == 'failure'
+      # The proofs above run to the end even when one fails, so one run shows every problem; this step then fails the run.
+      - name: Every proof must have passed
+        if: steps.engine.outcome == 'failure' || steps.installed.outcome == 'failure' || steps.share.outcome == 'failure' || steps.screens.outcome == 'failure'
         run: |
-          echo "The engine check failed. See engine-check.json in the evidence artifact."
+          echo "Engine check: ${{ steps.engine.outcome }}. Installed app: ${{ steps.installed.outcome }}. Network share: ${{ steps.share.outcome }}. Screens: ${{ steps.screens.outcome }}."
+          echo "See the step logs and the winui-evidence artifact."
           exit 1
 
       - uses: actions/upload-artifact@v4
