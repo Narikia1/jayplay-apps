@@ -292,7 +292,7 @@ jobs:
             $lines = @(Get-Content $env:JAYPLAY_TEST_OUT | ForEach-Object { $_ | ConvertFrom-Json })
             $lines | Where-Object { $_.error } | ForEach-Object { $problems += "$($run.Name): $($_.cmd): $($_.error)" }
             if (-not ($lines | Where-Object { $_.cmd -eq 'quit' })) { $problems += "$($run.Name): the script did not reach the end" }
-            $expected = @(Select-String -Path $script -Pattern '^shot (.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+            $expected = @(Select-String -Path $script -Pattern '^(?:shot|splash \S+) (.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
             foreach ($file in $expected) { if (-not (Test-Path $file)) { $problems += "$($run.Name): no picture $file" } }
             $state = @($lines | Where-Object { $_.cmd -eq 'state' })[0]
             $trimmed = @($lines | Where-Object { $_.cmd -eq 'dump' -and $_.trimmed }).Count
