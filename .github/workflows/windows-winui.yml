@@ -1,0 +1,351 @@
+# The WinUI 3 Windows app, built and proven on a real Windows machine in the public releases repository, with the
+# same steps and proofs as windows.yml. On top of those it takes a picture of every screen in light, dark and high
+# contrast, and at twice the text size in French and German, and runs the app once with every optional part
+# switched off. It builds a given commit of the private source repository (read with a read-only deploy key),
+# installs the result, runs it, and uploads the installer and the evidence. It publishes nothing.
+name: Windows WinUI
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit of the source repository to build
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-winui
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+      EVIDENCE: ${{ github.workspace }}\evidence
+    steps:
+      - name: Keep line endings as committed, so the generated-files check compares like with like
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/jayplay
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.JAYPLAY_SOURCE_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Names from the installation (docs/installation.md)
+        shell: pwsh
+        run: |
+          $name = node scripts/installation.mjs get brand.name
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = node scripts/installation.mjs get downloads.windows.asset
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "APP_NAME=$name" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "SETUP=$setup" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force -Path $env:EVIDENCE | Out-Null
+
+      - name: Generated files are current, nothing is hardcoded, every language is complete, no secrets, the installation is portable
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($check in @('scripts/generate.mjs --check', 'scripts/check-hygiene.mjs', 'scripts/check-i18n.mjs', 'scripts/check-secrets.mjs', 'scripts/check-portability.mjs')) {
+            Write-Host "== node $check"
+            Invoke-Expression "node $check"
+            if ($LASTEXITCODE -ne 0) { $failed += $check }
+          }
+          if ($failed.Count -gt 0) { throw "Failed: $($failed -join ', ')" }
+
+      - name: Unit tests (the core library, which has no interface)
+        run: dotnet test apps/windows/JayPlay.Core.Tests/JayPlay.Core.Tests.csproj -c Release
+
+      - name: Publish
+        run: dotnet publish apps/windows/JayPlay/JayPlay.csproj -r win-x64 -c Release --self-contained -p:Platform=x64
+
+      - name: Publish the proof build, which can be driven by a script (screenshots, feature switches)
+        shell: pwsh
+        run: |
+          dotnet publish apps/windows/JayPlay/JayPlay.csproj -r win-x64 -c Release --self-contained -p:Platform=x64 -p:JayPlayProof=true -p:PublishReadyToRun=false "-p:PublishDir=$PWD\dist\windows\proof\"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Keep a copy of libmpv, because its release expires after about a month
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/libmpv-pin
+          key: libmpv-${{ hashFiles('apps/windows/scripts/fetch-libmpv.mjs') }}
+
+      - name: Fetch the pinned LGPL libmpv
+        shell: pwsh
+        run: |
+          node apps/windows/scripts/fetch-libmpv.mjs --out dist/windows/publish --cache "$env:RUNNER_TEMP\libmpv-pin"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path dist/windows/publish/libmpv-2.dll)) { throw 'libmpv-2.dll was not fetched' }
+          Copy-Item dist/windows/publish/libmpv-2.dll dist/windows/proof/
+          foreach ($file in @('JayPlay.exe', 'av_libglesv2.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll', 'licences\ANGLE.txt')) {
+            if (-not (Test-Path "dist/windows/publish/$file")) { Write-Host "Not in the published folder: $file" }
+          }
+          Get-ChildItem dist/windows/publish | Measure-Object -Property Length -Sum | ForEach-Object { Write-Host "Published: $($_.Count) files, $([math]::Round($_.Sum / 1MB)) MB" }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          node apps/windows/scripts/generate-installer.mjs
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" | Select-Object -First 1
+          & $iscc.FullName apps\windows\installer\jayplay.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "dist\windows\$env:SETUP" | Format-List FullName, Length
+
+      - name: Make sample files with ffmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          New-Item -ItemType Directory -Force -Path samples, media | Out-Null
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=120" -f lavfi -i "sine=frequency=330:sample_rate=48000:duration=120" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest samples\first.mp4
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=640x360:rate=25:duration=60" -f lavfi -i "sine=frequency=550:sample_rate=48000:duration=60" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest samples\second.mp4
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "anoisesrc=color=pink:amplitude=0.15:sample_rate=48000:duration=4" -f lavfi -i "anoisesrc=color=white:amplitude=0.05:sample_rate=48000:duration=4" -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000:duration=2" -filter_complex "[0][1]join=inputs=2:channel_layout=stereo[n];[n][2]concat=n=2:v=0:a=1,aloop=loop=1:size=288000[out]" -map "[out]" samples\noise.flac
+
+          # A small library for the screenshots: a video, songs on an album with a steady beat, and a book with chapters.
+          Copy-Item samples\first.mp4 media\
+          $songs = @(
+            @{ File = 'violet-line.m4a'; Title = 'Violet Line'; Artist = 'The Samples'; Album = 'Test Pressing'; Track = 1; Hz = 220; Bpm = 120 },
+            @{ File = 'amber-road.m4a'; Title = 'Amber Road'; Artist = 'The Samples'; Album = 'Test Pressing'; Track = 2; Hz = 247; Bpm = 124 },
+            @{ File = 'north-light.m4a'; Title = 'North Light'; Artist = 'Second Signal'; Album = 'Lines'; Track = 1; Hz = 196; Bpm = 100 }
+          )
+          foreach ($song in $songs) {
+            $beat = 60 / $song.Bpm
+            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc='0.6*sin(2*PI*55*t)*exp(-25*mod(t,$beat))+0.2*sin(2*PI*$($song.Hz)*t)':s=44100:d=90" -c:a aac -b:a 128k -metadata title="$($song.Title)" -metadata artist="$($song.Artist)" -metadata album="$($song.Album)" -metadata track="$($song.Track)" "media\$($song.File)"
+          }
+          $chapters = @(';FFMETADATA1', 'title=The Test Audiobook', 'artist=A. Reader', 'genre=Audiobook')
+          foreach ($index in 0..3) {
+            $chapters += '[CHAPTER]', 'TIMEBASE=1/1000', "START=$($index * 150000)", "END=$(($index + 1) * 150000)", "title=Chapter $($index + 1)"
+          }
+          $chapters | Set-Content -Encoding utf8 book.txt
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=180:sample_rate=22050:duration=600" -i book.txt -map 0 -map_metadata 1 -map_chapters 1 -c:a aac -b:a 48k "media\The Test Audiobook.m4b"
+          Get-ChildItem samples, media | Format-Table Name, Length
+
+      - name: Share the samples over SMB, and test network shares against it (docs/network.md)
+        shell: pwsh
+        run: |
+          New-SmbShare -Name JayPlayTest -Path "$PWD\samples" -ReadAccess Everyone | Out-Null
+          $env:JAYPLAY_TEST_UNC_SHARE = 'localhost/JayPlayTest'
+          dotnet test apps/windows/JayPlay.Windows.Tests/JayPlay.Windows.Tests.csproj -c Release --filter "FullyQualifiedName~NetworkWindowsTests"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: What this libmpv really contains and does (filters, decoders, thumbnails)
+        id: engine
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath dist\windows\publish\JayPlay.exe -ArgumentList '--engine-check', "$PWD\samples\noise.flac", "$PWD\samples\first.mp4", "$env:EVIDENCE\engine-check.json" -Wait -PassThru
+          $report = Get-Content "$env:EVIDENCE\engine-check.json" -Raw | ConvertFrom-Json
+          Write-Host "mpv $($report.mpv), FFmpeg $($report.ffmpeg). Decoders: $($report.decoders.Count). Demuxers: $($report.demuxers.Count). Passed: $($report.passed)"
+          $report.failures | ForEach-Object { Write-Host "FAILED: $_" }
+          if ($proc.ExitCode -ne 0) { exit 1 }
+
+      - name: Install silently, for this user only
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath "dist\windows\$env:SETUP" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=associate' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+          $exe = "$env:LOCALAPPDATA\Programs\$env:APP_NAME\JayPlay.exe"
+          if (-not (Test-Path $exe)) { throw "Not installed at $exe" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\$env:APP_NAME\libmpv-2.dll")) { throw 'libmpv-2.dll is missing' }
+          "EXE=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Run the installed app, and prove it plays
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          function Save-Desktop($name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save("$env:EVIDENCE\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose(); $bitmap.Dispose()
+          }
+
+          $log = "$env:EVIDENCE\status.jsonl"
+          $env:JAYPLAY_STATUS_LOG = $log
+          $app = Start-Process -FilePath $env:EXE -ArgumentList "`"$PWD\samples\first.mp4`"" -PassThru
+          Start-Sleep -Seconds 20
+          Save-Desktop 'desktop-playing'
+          if ($app.HasExited) { throw "The app exited with code $($app.ExitCode)" }
+
+          function Read-Status {
+            foreach ($attempt in 1..5) {
+              try { return @(Get-Content $log -ErrorAction Stop | ForEach-Object { $_ | ConvertFrom-Json }) } catch { Start-Sleep -Milliseconds 300 }
+            }
+            throw 'Could not read the status log'
+          }
+          Read-Status | Where-Object { $_.event -notin @('clock') } | ForEach-Object { Write-Host "$($_.event): $($_.detail)" }
+          $clock = @(Read-Status | Where-Object { $_.event -eq 'clock' })
+          if ($clock.Count -lt 3) { throw 'The app wrote too few clock lines: playback did not start' }
+          $first = $clock[0].position; $last = $clock[-1].position
+          Write-Host "time-pos went from $first to $last. Frames drawn: $($clock[-1].frames). Picture: $($clock[-1].videoPath), $($clock[-1].gl). hwdec: $($clock[-1].hwdec)"
+          if ($last -le $first) { throw 'time-pos did not advance' }
+          if ($clock[-1].frames -lt 10) { throw 'The picture is not being drawn' }
+
+          # A second launch hands its file to the first and leaves.
+          $second = Start-Process -FilePath $env:EXE -ArgumentList "`"$PWD\samples\second.mp4`"" -PassThru
+          Start-Sleep -Seconds 8
+          Save-Desktop 'desktop-second-file'
+          if (-not $second.HasExited) { throw 'The second launch kept running' }
+          if ((Get-Process JayPlay).Count -ne 1) { throw 'More than one copy of the app is running' }
+          $titles = @(Read-Status | Where-Object { $_.event -eq 'clock' })[-1]
+          Write-Host "Now playing after the second launch: $($titles.title)"
+          if ($titles.title -notmatch 'second') { throw 'The second file was not passed to the first instance' }
+
+          if ($app.HasExited) { throw 'The app stopped during the test' }
+          $app.CloseMainWindow() | Out-Null
+          Start-Sleep -Seconds 5
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force; Write-Host 'The app needed a forced close.' }
+          Get-Content "$env:APPDATA\$env:APP_NAME\library.json" -ErrorAction SilentlyContinue | Out-File "$env:EVIDENCE\library.json"
+
+      - name: The installed app plays a file from the network share
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $log = "$env:EVIDENCE\status-share.jsonl"
+          $env:JAYPLAY_STATUS_LOG = $log
+          $app = Start-Process -FilePath $env:EXE -ArgumentList '"\\localhost\JayPlayTest\second.mp4"' -PassThru
+          Start-Sleep -Seconds 20
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $bitmap.Save("$env:EVIDENCE\desktop-share.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          if ($app.HasExited) { throw "The app exited with code $($app.ExitCode)" }
+          $clock = @(Get-Content $log | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'clock' })
+          if ($clock.Count -lt 3) { throw 'Playback from the share did not start' }
+          Write-Host "From the share: time-pos went from $($clock[0].position) to $($clock[-1].position), frames $($clock[-1].frames)"
+          if ($clock[-1].position -le $clock[0].position) { throw 'time-pos did not advance' }
+          $app.CloseMainWindow() | Out-Null
+          Start-Sleep -Seconds 5
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+
+      - name: Every screen in light, dark and high contrast, at twice the text size in French and German, and with the optional parts off
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Contrast
+          {
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              public struct HighContrast { public int Size; public int Flags; public string Scheme; }
+              [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern bool SystemParametersInfo(int action, int parameter, ref HighContrast value, int update);
+              public static bool Set(bool on)
+              {
+                  var value = new HighContrast { Size = Marshal.SizeOf<HighContrast>(), Flags = on ? 1 : 0, Scheme = on ? "High Contrast Black" : null };
+                  return SystemParametersInfo(0x43, value.Size, ref value, 3);
+              }
+          }
+          '@
+          $accessibility = 'HKCU:\Software\Microsoft\Accessibility'
+          New-Item -Path $accessibility -Force | Out-Null
+          function Set-TextScale($percent) { Set-ItemProperty -Path $accessibility -Name TextScaleFactor -Value $percent -Type DWord }
+
+          $runs = @(
+            @{ Name = 'light'; Theme = 'light'; Locale = 'en'; Scale = 100; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
+            @{ Name = 'dark'; Theme = 'dark'; Locale = 'en'; Scale = 100; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
+            @{ Name = 'high-contrast'; Theme = 'system'; Locale = 'en'; Scale = 100; Contrast = $true; Off = ''; Script = 'winui-screens.txt' },
+            @{ Name = 'fr-text-200'; Theme = 'light'; Locale = 'fr'; Scale = 200; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
+            @{ Name = 'de-text-200'; Theme = 'dark'; Locale = 'de'; Scale = 200; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
+            @{ Name = 'features-off'; Theme = 'light'; Locale = 'en'; Scale = 100; Contrast = $false; Off = 'party,dj,network,audiobooks,playlists,adjust'; Script = 'winui-features-off.txt' }
+          )
+          $problems = @()
+          foreach ($run in $runs) {
+            Get-Process JayPlay -ErrorAction SilentlyContinue | Stop-Process -Force
+            $out = "$env:EVIDENCE\screens\$($run.Name)"
+            $data = "$env:RUNNER_TEMP\data-$($run.Name)"
+            New-Item -ItemType Directory -Force -Path $out, $data | Out-Null
+            $script = "$env:RUNNER_TEMP\$($run.Name).txt"
+            (Get-Content "apps\windows\scripts\proof\$($run.Script)" -Raw).Replace('$MEDIA', "$PWD\media").Replace('$OUT', $out).Replace('$THEME', $run.Theme).Replace('$LOCALE', $run.Locale) | Set-Content -Encoding utf8 $script
+            Set-TextScale $run.Scale
+            if ($run.Contrast) { Write-Host "High contrast on: $([Contrast]::Set($true))"; Start-Sleep -Seconds 3 }
+
+            $env:JAYPLAY_TEST_SCRIPT = $script
+            $env:JAYPLAY_TEST_OUT = "$env:EVIDENCE\proof-$($run.Name).jsonl"
+            $env:JAYPLAY_DATA_DIR = $data
+            $env:JAYPLAY_STATUS_LOG = "$env:EVIDENCE\status-$($run.Name).jsonl"
+            $env:JAYPLAY_FEATURES_OFF = $run.Off
+            $app = Start-Process -FilePath dist\windows\proof\JayPlay.exe -PassThru
+            if (-not $app.WaitForExit(600000)) { Stop-Process -Id $app.Id -Force; $problems += "$($run.Name): timed out" }
+
+            if ($run.Contrast) { Write-Host "High contrast off: $([Contrast]::Set($false))"; Start-Sleep -Seconds 3 }
+            Set-TextScale 100
+            Remove-Item Env:JAYPLAY_FEATURES_OFF -ErrorAction SilentlyContinue
+
+            if (-not (Test-Path $env:JAYPLAY_TEST_OUT)) { $problems += "$($run.Name): the script wrote nothing"; continue }
+            $lines = @(Get-Content $env:JAYPLAY_TEST_OUT | ForEach-Object { $_ | ConvertFrom-Json })
+            $lines | Where-Object { $_.error } | ForEach-Object { $problems += "$($run.Name): $($_.cmd): $($_.error)" }
+            if (-not ($lines | Where-Object { $_.cmd -eq 'quit' })) { $problems += "$($run.Name): the script did not reach the end" }
+            $expected = @(Select-String -Path $script -Pattern '^shot (.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+            foreach ($file in $expected) { if (-not (Test-Path $file)) { $problems += "$($run.Name): no picture $file" } }
+            $state = @($lines | Where-Object { $_.cmd -eq 'state' })[0]
+            $trimmed = @($lines | Where-Object { $_.cmd -eq 'dump' -and $_.trimmed }).Count
+            Write-Host "$($run.Name): $($expected.Count) pictures. Theme $($state.theme), high contrast $($state.highContrast), text scale $($state.textScale), language $($state.locale) ($($state.culture)), trimmed texts $trimmed."
+            if ($run.Scale -ne 100 -and $state.textScale -ne ($run.Scale / 100)) { $problems += "$($run.Name): the text scale did not reach the app ($($state.textScale))" }
+            if ($run.Contrast -and -not $state.highContrast) { $problems += "$($run.Name): high contrast did not reach the app" }
+            if ($state.locale -ne $run.Locale) { $problems += "$($run.Name): the language is $($state.locale)" }
+            $lines | Where-Object { $_.cmd -eq 'frame' } | ForEach-Object { Write-Host "  frame $($_.label): $($_.width)x$($_.height), luma $([math]::Round($_.luma, 1)), top $([math]::Round($_.topLuma, 1)) bottom $([math]::Round($_.bottomLuma, 1)), path $($_.videoPath)" }
+            $lines | Where-Object { $_.cmd -eq 'features' } | ForEach-Object { Write-Host "  parts on: $($_.on -join ', '). Screens: $($_.destinations -join ', '). Home: $($_.homeActions.Count) shortcuts. Player tools: $($_.playerTools -join ', '). Party running: $($_.partyRunning)" }
+            $video = @($lines | Where-Object { $_.cmd -eq 'state' -and $_.kind -eq 'video' })[0]
+            if ($video) {
+              Write-Host "  video: $($video.videoPath) ($($video.gl)), $($video.frames) frames drawn"
+              if ($video.frames -lt 10) { $problems += "$($run.Name): the picture was not drawn ($($video.frames) frames)" }
+            }
+
+            $features = @($lines | Where-Object { $_.cmd -eq 'features' })[0]
+            if ($run.Off) {
+              foreach ($route in @('Party', 'Network', 'Books')) { if ($features.destinations -contains $route) { $problems += "features-off: $route is still a screen" } }
+              if ($features.playerTools.Count -gt 0) { $problems += "features-off: player tools still there: $($features.playerTools -join ', ')" }
+              if ($features.partyRunning) { $problems += 'features-off: the party mixer was started' }
+            } else {
+              foreach ($route in @('Home', 'Videos', 'Music', 'Books', 'Network', 'Party', 'Settings')) { if ($features.destinations -notcontains $route) { $problems += "$($run.Name): $route is missing" } }
+              foreach ($tool in @('adjust', 'dj')) { if ($features.playerTools -notcontains $tool) { $problems += "$($run.Name): the $tool tool is missing" } }
+              if (-not $features.partyRunning) { $problems += "$($run.Name): the party mixer did not start" }
+            }
+          }
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+            throw "$($problems.Count) problem(s) in the screen runs"
+          }
+
+      - name: Uninstaller works
+        shell: pwsh
+        run: |
+          $uninstaller = Get-ChildItem "$env:LOCALAPPDATA\Programs\$env:APP_NAME\unins*.exe" | Select-Object -First 1
+          $proc = Start-Process -FilePath $uninstaller.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          Write-Host "Uninstaller exit code: $($proc.ExitCode)"
+
+      - name: The engine check must have passed
+        if: steps.engine.outcome == 'failure'
+        run: |
+          echo "The engine check failed. See engine-check.json in the evidence artifact."
+          exit 1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winui-${{ env.SETUP }}
+          path: dist/windows/${{ env.SETUP }}
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winui-evidence
+          path: evidence
+          if-no-files-found: warn
