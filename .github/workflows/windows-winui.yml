@@ -151,6 +151,7 @@ jobs:
           $proc = Start-Process -FilePath dist\windows\publish\JayPlay.exe -ArgumentList '--engine-check', "$PWD\samples\noise.flac", "$PWD\samples\first.mp4", "$env:EVIDENCE\engine-check.json" -Wait -PassThru
           $report = Get-Content "$env:EVIDENCE\engine-check.json" -Raw | ConvertFrom-Json
           Write-Host "mpv $($report.mpv), FFmpeg $($report.ffmpeg). Decoders: $($report.decoders.Count). Demuxers: $($report.demuxers.Count). Passed: $($report.passed)"
+          Write-Host "Thumbnail of the video sample: $($report.thumbnail.bytes) bytes, brightness $($report.thumbnail.luma) of 255"
           $report.failures | ForEach-Object { Write-Host "FAILED: $_" }
           if ($proc.ExitCode -ne 0) { exit 1 }
 
