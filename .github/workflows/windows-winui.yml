@@ -116,7 +116,8 @@ jobs:
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i "anoisesrc=color=pink:amplitude=0.15:sample_rate=48000:duration=4" -f lavfi -i "anoisesrc=color=white:amplitude=0.05:sample_rate=48000:duration=4" -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000:duration=2" -filter_complex "[0][1]join=inputs=2:channel_layout=stereo[n];[n][2]concat=n=2:v=0:a=1,aloop=loop=1:size=288000[out]" -map "[out]" samples\noise.flac
 
           # A small library for the screenshots: a video, songs on an album with a steady beat, and a book with chapters.
-          Copy-Item samples\first.mp4 media\
+          # The library's video is light along the top and dark along the bottom, so the screen runs can tell an upright picture.
+          ffmpeg -hide_banner -loglevel error -y -i samples\first.mp4 -vf "drawbox=x=0:y=0:w=iw:h=ih/8:color=white:t=fill,drawbox=x=0:y=ih*7/8:w=iw:h=ih/8:color=black:t=fill" -c:v libx264 -pix_fmt yuv420p -c:a copy media\first.mp4
           $songs = @(
             @{ File = 'violet-line.m4a'; Title = 'Violet Line'; Artist = 'The Samples'; Album = 'Test Pressing'; Track = 1; Hz = 220; Bpm = 120 },
             @{ File = 'amber-road.m4a'; Title = 'Amber Road'; Artist = 'The Samples'; Album = 'Test Pressing'; Track = 2; Hz = 247; Bpm = 124 },
@@ -316,7 +317,12 @@ jobs:
             if ($run.Scale -ne 100 -and $state.textScale -ne ($run.Scale / 100)) { $problems += "$($run.Name): the text scale did not reach the app ($($state.textScale))" }
             if ($run.Contrast -and -not $state.highContrast) { $problems += "$($run.Name): high contrast did not reach the app" }
             if ($state.locale -ne $run.Locale) { $problems += "$($run.Name): the language is $($state.locale)" }
-            $lines | Where-Object { $_.cmd -eq 'frame' } | ForEach-Object { Write-Host "  frame $($_.label): $($_.width)x$($_.height), luma $([math]::Round($_.luma, 1)), top $([math]::Round($_.topLuma, 1)) bottom $([math]::Round($_.bottomLuma, 1)), path $($_.videoPath)" }
+            $lines | Where-Object { $_.cmd -eq 'frame' } | ForEach-Object {
+              Write-Host "  frame $($_.label): $($_.width)x$($_.height), luma $([math]::Round($_.luma, 1)), top $([math]::Round($_.topLuma, 1)) bottom $([math]::Round($_.bottomLuma, 1)), path $($_.videoPath)"
+              if ($_.topLuma -le $_.bottomLuma + 20) { $problems += "$($run.Name): the picture is upside down or missing (top $([math]::Round($_.topLuma)), bottom $([math]::Round($_.bottomLuma)))" }
+              if ($_.videoPath -ne 'gpu') { $problems += "$($run.Name): the picture took the $($_.videoPath) path, not Direct3D and ANGLE" }
+            }
+            $lines | Where-Object { $_.cmd -eq 'dump' -and $_.trimmed } | ForEach-Object { Write-Host "  cut short: '$($_.text)' in $([math]::Round($_.width)) px" }
             $lines | Where-Object { $_.cmd -eq 'features' } | ForEach-Object { Write-Host "  parts on: $($_.on -join ', '). Screens: $($_.destinations -join ', '). Home: $($_.homeActions.Count) shortcuts. Player tools: $($_.playerTools -join ', '). Party running: $($_.partyRunning)" }
             $video = @($lines | Where-Object { $_.cmd -eq 'state' -and $_.kind -eq 'video' })[0]
             if ($video) {
