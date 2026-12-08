@@ -373,7 +373,7 @@ jobs:
             throw "$($problems.Count) problem(s) with the update"
           }
 
-      - name: The installed app plays, takes real keys, a dropped file and a second launch's file, and saves when Windows signs out
+      - name: The installed app plays, takes real keys and a second launch's file, and saves when Windows signs out
         id: installed
         continue-on-error: true
         shell: pwsh
@@ -385,13 +385,9 @@ jobs:
           using System.Threading;
           public static class Desk
           {
-              [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
               [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
               [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
               [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-              [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
-              [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
-              [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
               [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
               public static bool Focus(IntPtr window)
               {
@@ -408,40 +404,6 @@ jobs:
                   keybd_event(key, 0, 0, UIntPtr.Zero);
                   Thread.Sleep(60);
                   keybd_event(key, 0, 2, UIntPtr.Zero);
-              }
-              public static int[] Middle(IntPtr window)
-              {
-                  GetWindowRect(window, out var rect);
-                  return new[] { (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2 };
-              }
-              [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
-              // A move as the mouse makes it: input Windows sees, not only the cursor put somewhere.
-              private static void Move(int x, int y)
-              {
-                  SetCursorPos(x, y);
-                  mouse_event(0x8001, x * 65535 / (GetSystemMetrics(0) - 1), y * 65535 / (GetSystemMetrics(1) - 1), 0, UIntPtr.Zero);
-              }
-              public static void Drag(int fromX, int fromY, int toX, int toY)
-              {
-                  Move(fromX, fromY);
-                  Thread.Sleep(300);
-                  mouse_event(0x2, 0, 0, 0, UIntPtr.Zero);
-                  Thread.Sleep(300);
-                  for (var step = 1; step <= 40; step++)
-                  {
-                      Move(fromX + (toX - fromX) * step / 40, fromY + (toY - fromY) * step / 40);
-                      Thread.Sleep(40);
-                  }
-                  // A window answers a drag a moment after the pointer arrives; small moves over it, as a hand makes,
-                  // ask again until it says it takes the file, and only then the button goes up.
-                  for (var wiggle = 0; wiggle < 20; wiggle++)
-                  {
-                      Move(toX + (wiggle % 2 == 0 ? 4 : -4), toY);
-                      Thread.Sleep(100);
-                  }
-                  Move(toX, toY);
-                  Thread.Sleep(500);
-                  mouse_event(0x4, 0, 0, 0, UIntPtr.Zero);
               }
               public static void EndSession(IntPtr window)
               {
@@ -513,39 +475,6 @@ jobs:
           if (-not ($windows | Where-Object { $_.presenter -eq 'FullScreen' })) { $problems += 'F did not go full screen' }
           if ($windows.Count -eq 0 -or $windows[-1].presenter -ne 'Overlapped') { $problems += 'Esc did not leave full screen' }
 
-          # A file dropped from another program, as from File Explorer: it plays.
-          $dragger = "$env:RUNNER_TEMP\drag.ps1"
-          @'
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $form = New-Object System.Windows.Forms.Form
-          $form.StartPosition = 'Manual'; $form.Location = New-Object System.Drawing.Point(10, 10); $form.Size = New-Object System.Drawing.Size(220, 160); $form.TopMost = $true
-          $form.Add_MouseDown({
-            $files = New-Object System.Collections.Specialized.StringCollection
-            $files.Add($env:DRAG_FILE) | Out-Null
-            $data = New-Object System.Windows.Forms.DataObject
-            $data.SetFileDropList($files)
-            $result = $form.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]::Copy)
-            Set-Content -Path $env:DRAG_RESULT -Value $result
-            $form.Close()
-          })
-          [System.Windows.Forms.Application]::Run($form)
-          '@ | Set-Content -Encoding utf8 $dragger
-          $env:DRAG_FILE = "$PWD\samples\second.mp4"
-          $env:DRAG_RESULT = "$env:RUNNER_TEMP\drag-result.txt"
-          $source = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $dragger -PassThru
-          Start-Sleep -Seconds 4
-          $middle = [Desk]::Middle($window)
-          [Desk]::Drag(110, 90, $middle[0], $middle[1])
-          Start-Sleep -Seconds 8
-          Save-Desktop 'desktop-dropped'
-          if (-not $source.HasExited) { Stop-Process -Id $source.Id -Force }
-          $dropped = Get-Content $env:DRAG_RESULT -ErrorAction SilentlyContinue
-          $drops = @(Read-Status | Where-Object { $_.event -eq 'drop' })
-          $drags = @(Read-Status | Where-Object { $_.event -eq 'drag' })
-          $now = (Clock)[-1]
-          Write-Host "Drop: the source says $dropped; the app saw $($drags.Count) drag(s) come in ($(($drags | ForEach-Object { $_.detail }) -join ', ')) and took $($drops.Count) drop(s); now playing $($now.title)"
-          if ($drops.Count -eq 0 -or $now.title -notmatch 'second') { $problems += "a dropped file did not play (source: $dropped, drops: $($drops.Count), playing: $($now.title))" }
-
           # A second launch hands its file to the first and leaves.
           $second = Start-Process -FilePath $env:EXE -ArgumentList "`"$PWD\samples\first.mp4`"" -PassThru
           Start-Sleep -Seconds 8
@@ -576,6 +505,134 @@ jobs:
             $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
             throw "$($problems.Count) problem(s) with the installed app"
           }
+
+      - name: A file dragged from another program onto the installed app plays
+        id: drop
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # WinUI takes no drops while it runs as administrator, and the runner runs everything so; a person's desktop
+          # starts programs at medium integrity. So the app and the program the file comes from start as the desktop
+          # would start them, through a task limited to the signed-in user's own rights, and the mouse drags between them.
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+          public static class Mouse
+          {
+              [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+              [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+              [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+              [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+              [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+              public static int[] Middle(IntPtr window)
+              {
+                  GetWindowRect(window, out var rect);
+                  return new[] { (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2 };
+              }
+              // A move as the mouse makes it: input Windows sees, not only the cursor put somewhere.
+              private static void Move(int x, int y)
+              {
+                  SetCursorPos(x, y);
+                  mouse_event(0x8001, x * 65535 / (GetSystemMetrics(0) - 1), y * 65535 / (GetSystemMetrics(1) - 1), 0, UIntPtr.Zero);
+              }
+              public static void Drag(int fromX, int fromY, int toX, int toY)
+              {
+                  Move(fromX, fromY);
+                  Thread.Sleep(300);
+                  mouse_event(0x2, 0, 0, 0, UIntPtr.Zero);
+                  Thread.Sleep(300);
+                  for (var step = 1; step <= 40; step++)
+                  {
+                      Move(fromX + (toX - fromX) * step / 40, fromY + (toY - fromY) * step / 40);
+                      Thread.Sleep(40);
+                  }
+                  // A window answers a drag a moment after the pointer arrives; small moves over it, as a hand makes.
+                  for (var wiggle = 0; wiggle < 20; wiggle++)
+                  {
+                      Move(toX + (wiggle % 2 == 0 ? 4 : -4), toY);
+                      Thread.Sleep(100);
+                  }
+                  Move(toX, toY);
+                  Thread.Sleep(500);
+                  mouse_event(0x4, 0, 0, 0, UIntPtr.Zero);
+              }
+          }
+          '@
+          function Save-Desktop($name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save("$env:EVIDENCE\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose(); $bitmap.Dispose()
+          }
+          # A folder both sides may write in, whatever rights each has.
+          $shared = "$env:RUNNER_TEMP\drop"
+          New-Item -ItemType Directory -Force $shared | Out-Null
+          icacls $shared /grant '*S-1-1-0:(OI)(CI)F' /setintegritylevel '(OI)(CI)M' | Out-Null
+          $log = "$shared\status.jsonl"
+          function Read-Status { @(Get-Content $log -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
+          $user = "$env:USERDOMAIN\$env:USERNAME"
+          $system = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          Write-Host "This step runs as $user, $(((whoami /groups) | Select-String 'Mandatory Label') -replace '\s+', ' '); UAC EnableLUA=$($system.EnableLUA)"
+          function Start-AsDesktop($name, $lines) {
+            $script = "$shared\$name.cmd"
+            (@('@echo off', "whoami /groups | findstr /c:`"Mandatory Label`" > `"$shared\$name-rights.txt`"") + $lines) | Set-Content -Encoding ascii $script
+            $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"$script`""
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName "JayPlay proof $name" -Action $action -Principal $principal -Force | Out-Null
+            Start-ScheduledTask -TaskName "JayPlay proof $name"
+          }
+
+          Start-AsDesktop 'app' @("set JAYPLAY_STATUS_LOG=$log", "start `"`" `"$env:EXE`" `"$PWD\samples\first.mp4`"")
+          $app = $null
+          foreach ($attempt in 1..30) {
+            Start-Sleep -Seconds 1
+            $app = Get-Process JayPlay -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            if ($app) { break }
+          }
+          if (-not $app) { throw 'The app started as the desktop starts it did not open a window' }
+          Start-Sleep -Seconds 12
+          Write-Host "The app runs with $((Get-Content "$shared\app-rights.txt" -ErrorAction SilentlyContinue) -replace '\s+', ' ')"
+
+          $dragger = "$shared\drag.ps1"
+          @'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $form = New-Object System.Windows.Forms.Form
+          $form.StartPosition = 'Manual'; $form.Location = New-Object System.Drawing.Point(10, 10); $form.Size = New-Object System.Drawing.Size(220, 160); $form.TopMost = $true
+          $form.Add_Shown({ Set-Content -Path "$env:DRAG_RESULT.shown" -Value 'shown' })
+          $form.Add_MouseDown({
+            $files = New-Object System.Collections.Specialized.StringCollection
+            $files.Add($env:DRAG_FILE) | Out-Null
+            $data = New-Object System.Windows.Forms.DataObject
+            $data.SetFileDropList($files)
+            $result = $form.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]::Copy)
+            Set-Content -Path $env:DRAG_RESULT -Value $result
+            $form.Close()
+          })
+          [System.Windows.Forms.Application]::Run($form)
+          '@ | Set-Content -Encoding utf8 $dragger
+          $result = "$shared\drag-result.txt"
+          Start-AsDesktop 'source' @("set DRAG_FILE=$PWD\samples\second.mp4", "set DRAG_RESULT=$result", "start `"`" powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File `"$dragger`"")
+          foreach ($attempt in 1..20) { if (Test-Path "$result.shown") { break }; Start-Sleep -Seconds 1 }
+          Write-Host "The source window is shown: $(Test-Path "$result.shown"); it runs with $((Get-Content "$shared\source-rights.txt" -ErrorAction SilentlyContinue) -replace '\s+', ' ')"
+          Start-Sleep -Seconds 2
+          $middle = [Mouse]::Middle($app.MainWindowHandle)
+          [Mouse]::Drag(110, 90, $middle[0], $middle[1])
+          Start-Sleep -Seconds 8
+          Save-Desktop 'desktop-dropped'
+          $dropped = Get-Content $result -ErrorAction SilentlyContinue
+          $drags = @(Read-Status | Where-Object { $_.event -eq 'drag' })
+          $drops = @(Read-Status | Where-Object { $_.event -eq 'drop' })
+          $now = @(Read-Status | Where-Object { $_.event -eq 'clock' })[-1]
+          Write-Host "Drop: the source says $dropped; the app saw $($drags.Count) drag(s) come in ($(($drags | ForEach-Object { $_.detail }) -join ', ')) and took $($drops.Count) drop(s); now playing $($now.title)"
+          Get-Process JayPlay -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'drag\.ps1' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          'app', 'source' | ForEach-Object { Unregister-ScheduledTask -TaskName "JayPlay proof $_" -Confirm:$false -ErrorAction SilentlyContinue }
+          Copy-Item $log "$env:EVIDENCE\status-drop.jsonl" -ErrorAction SilentlyContinue
+          if ($drops.Count -eq 0 -or $now.title -notmatch 'second') { throw "a dropped file did not play (source: $dropped, drops: $($drops.Count), playing: $($now.title))" }
 
       - name: The installed app plays a file from the network share
         id: share
@@ -743,7 +800,9 @@ jobs:
               private static extern bool SystemParametersInfo(int action, int parameter, ref HighContrast value, int update);
               public static bool Set(string scheme)
               {
-                  var value = new HighContrast { Size = Marshal.SizeOf<HighContrast>(), Flags = scheme == null ? 0 : 1, Scheme = scheme };
+                  // PowerShell hands $null to a string as "", so either means off.
+                  var off = string.IsNullOrEmpty(scheme);
+                  var value = new HighContrast { Size = Marshal.SizeOf<HighContrast>(), Flags = off ? 0 : 1, Scheme = off ? null : scheme };
                   return SystemParametersInfo(0x43, value.Size, ref value, 3);
               }
           }
@@ -839,9 +898,9 @@ jobs:
 
       # The proofs above run to the end even when one fails, so one run shows every problem; this step then fails the run.
       - name: Every proof must have passed
-        if: steps.engine.outcome == 'failure' || steps.update.outcome == 'failure' || steps.installed.outcome == 'failure' || steps.share.outcome == 'failure' || steps.screens.outcome == 'failure' || steps.contrast.outcome == 'failure' || steps.proofs.outcome == 'failure' || steps.uninstall.outcome == 'failure'
+        if: steps.engine.outcome == 'failure' || steps.update.outcome == 'failure' || steps.installed.outcome == 'failure' || steps.drop.outcome == 'failure' || steps.share.outcome == 'failure' || steps.screens.outcome == 'failure' || steps.contrast.outcome == 'failure' || steps.proofs.outcome == 'failure' || steps.uninstall.outcome == 'failure'
         run: |
-          echo "Checks: ${{ steps.checks.outcome }}. Engine: ${{ steps.engine.outcome }}. Update: ${{ steps.update.outcome }}. Installed app: ${{ steps.installed.outcome }}. Network share: ${{ steps.share.outcome }}. Screens: ${{ steps.screens.outcome }}. Contrast while running: ${{ steps.contrast.outcome }}. Deeper proofs: ${{ steps.proofs.outcome }}. Uninstaller: ${{ steps.uninstall.outcome }}."
+          echo "Checks: ${{ steps.checks.outcome }}. Engine: ${{ steps.engine.outcome }}. Update: ${{ steps.update.outcome }}. Installed app: ${{ steps.installed.outcome }}. Drag and drop: ${{ steps.drop.outcome }}. Network share: ${{ steps.share.outcome }}. Screens: ${{ steps.screens.outcome }}. Contrast while running: ${{ steps.contrast.outcome }}. Deeper proofs: ${{ steps.proofs.outcome }}. Uninstaller: ${{ steps.uninstall.outcome }}."
           echo "See the step logs and the evidence artifact."
           exit 1
 
