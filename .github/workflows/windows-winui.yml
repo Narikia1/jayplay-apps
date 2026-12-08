@@ -148,8 +148,9 @@ jobs:
             $beat = 60 / $song.Bpm
             ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc='0.6*sin(2*PI*55*t)*exp(-25*mod(t,$beat))+0.2*sin(2*PI*$($song.Hz)*t)':s=44100:d=90" -c:a aac -b:a 128k -metadata title="$($song.Title)" -metadata artist="$($song.Artist)" -metadata album="$($song.Album)" -metadata track="$($song.Track)" "media\$($song.File)"
           }
-          # A protected file is told apart by its type, so a renamed song stands in for one.
-          Copy-Item media\violet-line.m4a "media\Protected Song.m4p"
+          # A protected file is told apart by its type, so a song in an .m4p stands in for one. It has a title of its
+          # own, so the scripts' "Violet Line" is the song that plays.
+          ffmpeg -hide_banner -loglevel error -y -i media\violet-line.m4a -c copy -metadata title="Protected Song" -f mp4 "media\Protected Song.m4p"
           $chapters = @(';FFMETADATA1', 'title=The Test Audiobook', 'artist=A. Reader', 'genre=Audiobook')
           foreach ($index in 0..3) {
             $chapters += '[CHAPTER]', 'TIMEBASE=1/1000', "START=$($index * 150000)", "END=$(($index + 1) * 150000)", "title=Chapter $($index + 1)"
@@ -331,6 +332,10 @@ jobs:
           if ($left.Count -gt 0) { $problems += "left behind from the old program: $(($left | Select-Object -First 8) -join ', ')" }
           if ($missing.Count -gt 0) { $problems += "not installed: $(($missing | Select-Object -First 8) -join ', ')" }
           if (-not (Test-Path "$dir\Microsoft.WinUI.dll")) { $problems += 'the installed app is not the WinUI one' }
+          # The notices that must travel with the libraries (core/catalog.json lists them on the website too).
+          foreach ($notice in @('ANGLE.txt', 'SkiaSharp.txt', 'SkiaSharp-notices.txt', 'WindowsAppSDK.txt', 'WindowsAppSDK-notices.txt')) {
+            if (-not (Test-Path "$dir\licences\$notice")) { $problems += "licences\$notice is not installed" }
+          }
 
           # The new app on the old data: what it found, against what the old app left.
           $log = "$env:EVIDENCE\status-update.jsonl"
@@ -409,18 +414,33 @@ jobs:
                   GetWindowRect(window, out var rect);
                   return new[] { (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2 };
               }
+              [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+              // A move as the mouse makes it: input Windows sees, not only the cursor put somewhere.
+              private static void Move(int x, int y)
+              {
+                  SetCursorPos(x, y);
+                  mouse_event(0x8001, x * 65535 / (GetSystemMetrics(0) - 1), y * 65535 / (GetSystemMetrics(1) - 1), 0, UIntPtr.Zero);
+              }
               public static void Drag(int fromX, int fromY, int toX, int toY)
               {
-                  SetCursorPos(fromX, fromY);
+                  Move(fromX, fromY);
                   Thread.Sleep(300);
                   mouse_event(0x2, 0, 0, 0, UIntPtr.Zero);
                   Thread.Sleep(300);
                   for (var step = 1; step <= 40; step++)
                   {
-                      SetCursorPos(fromX + (toX - fromX) * step / 40, fromY + (toY - fromY) * step / 40);
+                      Move(fromX + (toX - fromX) * step / 40, fromY + (toY - fromY) * step / 40);
                       Thread.Sleep(40);
                   }
-                  Thread.Sleep(800);
+                  // A window answers a drag a moment after the pointer arrives; small moves over it, as a hand makes,
+                  // ask again until it says it takes the file, and only then the button goes up.
+                  for (var wiggle = 0; wiggle < 20; wiggle++)
+                  {
+                      Move(toX + (wiggle % 2 == 0 ? 4 : -4), toY);
+                      Thread.Sleep(100);
+                  }
+                  Move(toX, toY);
+                  Thread.Sleep(500);
                   mouse_event(0x4, 0, 0, 0, UIntPtr.Zero);
               }
               public static void EndSession(IntPtr window)
@@ -521,8 +541,9 @@ jobs:
           if (-not $source.HasExited) { Stop-Process -Id $source.Id -Force }
           $dropped = Get-Content $env:DRAG_RESULT -ErrorAction SilentlyContinue
           $drops = @(Read-Status | Where-Object { $_.event -eq 'drop' })
+          $drags = @(Read-Status | Where-Object { $_.event -eq 'drag' })
           $now = (Clock)[-1]
-          Write-Host "Drop: the source says $dropped; the app took $($drops.Count) drop(s); now playing $($now.title)"
+          Write-Host "Drop: the source says $dropped; the app saw $($drags.Count) drag(s) come in ($(($drags | ForEach-Object { $_.detail }) -join ', ')) and took $($drops.Count) drop(s); now playing $($now.title)"
           if ($drops.Count -eq 0 -or $now.title -notmatch 'second') { $problems += "a dropped file did not play (source: $dropped, drops: $($drops.Count), playing: $($now.title))" }
 
           # A second launch hands its file to the first and leaves.
@@ -759,6 +780,10 @@ jobs:
           $lines | Where-Object { $_.error } | ForEach-Object { $problems += "$($_.cmd): $($_.error)" }
           if (-not ($lines | Where-Object { $_.cmd -eq 'quit' })) { $problems += 'the script did not reach the end' }
           Get-Content $env:JAYPLAY_STATUS_LOG -ErrorAction SilentlyContinue | Select-String '"event":"unhandled"' | ForEach-Object { $problems += "unhandled: $_" }
+          $lines | Where-Object { $_.cmd -eq 'waitcontrast' } | ForEach-Object {
+            Write-Host "Waited for $($_.wanted): reached $($_.reached) (high contrast $($_.highContrast), light palette $($_.lightPalette))"
+            if (-not $_.reached) { $problems += "the app never got to the $($_.wanted) contrast palette" }
+          }
           $states = @($lines | Where-Object { $_.cmd -eq 'state' })
           Write-Host "High contrast at each step: $(($states | ForEach-Object { $_.highContrast }) -join ', ')"
           if (($states | ForEach-Object { [bool]$_.highContrast }) -join ',' -ne 'False,True,True,False') { $problems += 'the app did not follow the contrast theme on, changed and off' }
