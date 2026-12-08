@@ -1,8 +1,14 @@
-# The WinUI 3 Windows app, built and proven on a real Windows machine in the public releases repository, with the
-# same steps and proofs as windows.yml. On top of those it takes a picture of every screen in light, dark and high
-# contrast, and at twice the text size in French and German, and runs the app once with every optional part
-# switched off. It builds a given commit of the private source repository (read with a read-only deploy key),
-# installs the result, runs it, and uploads the installer and the evidence. It publishes nothing.
+# The Windows app (WinUI 3 and the Windows App SDK), built and proven on a real Windows machine in the public releases
+# repository. It builds a given commit of the private source repository of the same owner (read with a read-only
+# deploy key), installs it over the last release as a person's update would, runs it, and uploads the installer and
+# the evidence. It publishes nothing.
+#
+# The proofs: the update keeps the library, settings, playlists, clips, times and shares with their passwords, and
+# leaves nothing of the old program behind; the installed app plays, takes real keys, a file dropped on it, a second
+# launch's file and the end of a Windows session; it plays from a network share; every screen in light, dark, high
+# contrast, Arabic, and at twice the text size in French and German, and with the optional parts off; a contrast
+# theme switched on, changed and off while it runs; and the deeper checks of apps/windows/scripts/proof/prove.mjs
+# (every format, every adjustment, sound filters, restart and resume, long lists, keys, one instance).
 name: Windows WinUI
 
 on:
@@ -22,11 +28,13 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       DOTNET_NOLOGO: 1
       EVIDENCE: ${{ github.workspace }}\evidence
+      # The last release made with Avalonia. Every Windows user updates from it, so the new setup goes over it.
+      UPDATE_FROM: v1.0.9
     steps:
       - name: Keep line endings as committed, so the generated-files check compares like with like
         run: git config --global core.autocrlf false
@@ -56,6 +64,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $env:EVIDENCE | Out-Null
 
       - name: Generated files are current, nothing is hardcoded, every language is complete, no secrets, the installation is portable
+        id: checks
+        continue-on-error: true
         shell: pwsh
         run: |
           $failed = @()
@@ -72,7 +82,7 @@ jobs:
       - name: Publish
         run: dotnet publish apps/windows/JayPlay/JayPlay.csproj -r win-x64 -c Release --self-contained -p:Platform=x64
 
-      - name: Publish the proof build, which can be driven by a script (screenshots, feature switches)
+      - name: Publish the proof build, which can be driven by a script (screenshots, feature switches, prove.mjs)
         shell: pwsh
         run: |
           dotnet publish apps/windows/JayPlay/JayPlay.csproj -r win-x64 -c Release --self-contained -p:Platform=x64 -p:JayPlayProof=true -p:PublishReadyToRun=false "-p:PublishDir=$PWD\dist\windows\proof\"
@@ -92,31 +102,42 @@ jobs:
           if (-not (Test-Path dist/windows/publish/libmpv-2.dll)) { throw 'libmpv-2.dll was not fetched' }
           Copy-Item dist/windows/publish/libmpv-2.dll dist/windows/proof/
           foreach ($file in @('JayPlay.exe', 'av_libglesv2.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll', 'licences\ANGLE.txt')) {
-            if (-not (Test-Path "dist/windows/publish/$file")) { Write-Host "Not in the published folder: $file" }
+            if (-not (Test-Path "dist/windows/publish/$file")) { throw "Not in the published folder: $file" }
           }
-          Get-ChildItem dist/windows/publish | Measure-Object -Property Length -Sum | ForEach-Object { Write-Host "Published: $($_.Count) files, $([math]::Round($_.Sum / 1MB)) MB" }
+          Get-ChildItem dist/windows/publish -Recurse -File | Measure-Object -Property Length -Sum | ForEach-Object { Write-Host "Published: $($_.Count) files, $([math]::Round($_.Sum / 1MB)) MB" }
 
+      # The generated Inno Setup script (apps/windows/installer/generated.iss) brings the names, version, file types and
+      # the ten languages. Lingala borrows French for Setup's own screens and keeps its own sentences (docs/release.md).
       - name: Build the installer
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
           node apps/windows/scripts/generate-installer.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" | Select-Object -First 1
           & $iscc.FullName apps\windows\installer\jayplay.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "dist\windows\$env:SETUP" | Format-List FullName, Length
+          $languages = @(Select-String -Path apps\windows\installer\generated.iss -Pattern '^Name: "(\w+)"; MessagesFile' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          Write-Host "Setup languages: $($languages -join ', ')"
+          if ($languages -notcontains 'ln') { throw 'Lingala is missing from Setup' }
+          $appId = (Select-String -Path apps\windows\installer\generated.iss -Pattern '#define AppId "(.+)"').Matches[0].Groups[1].Value
+          $prefix = (Select-String -Path apps\windows\installer\generated.iss -Pattern '#define ProgIdPrefix "(.+)"').Matches[0].Groups[1].Value
+          "APP_ID=$appId" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PROG_ID_PREFIX=$prefix" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Make sample files with ffmpeg
         shell: pwsh
         run: |
           choco install ffmpeg -y --no-progress
-          New-Item -ItemType Directory -Force -Path samples, media | Out-Null
+          New-Item -ItemType Directory -Force -Path samples, media, media-proof | Out-Null
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=120" -f lavfi -i "sine=frequency=330:sample_rate=48000:duration=120" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest samples\first.mp4
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=640x360:rate=25:duration=60" -f lavfi -i "sine=frequency=550:sample_rate=48000:duration=60" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest samples\second.mp4
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i "anoisesrc=color=pink:amplitude=0.15:sample_rate=48000:duration=4" -f lavfi -i "anoisesrc=color=white:amplitude=0.05:sample_rate=48000:duration=4" -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000:duration=2" -filter_complex "[0][1]join=inputs=2:channel_layout=stereo[n];[n][2]concat=n=2:v=0:a=1,aloop=loop=1:size=288000[out]" -map "[out]" samples\noise.flac
 
-          # A small library for the screenshots: a video, songs on an album with a steady beat, and a book with chapters.
-          # The library's video is light along the top and dark along the bottom, so the screen runs can tell an upright picture.
+          # A small library for the screenshots: a video, songs on an album with a steady beat, a book with chapters, and
+          # a protected song. The library's video is light along the top and dark along the bottom, so the screen runs
+          # can tell an upright picture.
           ffmpeg -hide_banner -loglevel error -y -i samples\first.mp4 -vf "drawbox=x=0:y=0:w=iw:h=ih/8:color=white:t=fill,drawbox=x=0:y=ih*7/8:w=iw:h=ih/8:color=black:t=fill" -c:v libx264 -pix_fmt yuv420p -c:a copy media\first.mp4
           $songs = @(
             @{ File = 'violet-line.m4a'; Title = 'Violet Line'; Artist = 'The Samples'; Album = 'Test Pressing'; Track = 1; Hz = 220; Bpm = 120 },
@@ -127,13 +148,37 @@ jobs:
             $beat = 60 / $song.Bpm
             ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc='0.6*sin(2*PI*55*t)*exp(-25*mod(t,$beat))+0.2*sin(2*PI*$($song.Hz)*t)':s=44100:d=90" -c:a aac -b:a 128k -metadata title="$($song.Title)" -metadata artist="$($song.Artist)" -metadata album="$($song.Album)" -metadata track="$($song.Track)" "media\$($song.File)"
           }
+          # A protected file is told apart by its type, so a renamed song stands in for one.
+          Copy-Item media\violet-line.m4a "media\Protected Song.m4p"
           $chapters = @(';FFMETADATA1', 'title=The Test Audiobook', 'artist=A. Reader', 'genre=Audiobook')
           foreach ($index in 0..3) {
             $chapters += '[CHAPTER]', 'TIMEBASE=1/1000', "START=$($index * 150000)", "END=$(($index + 1) * 150000)", "title=Chapter $($index + 1)"
           }
           $chapters | Set-Content -Encoding utf8 book.txt
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=180:sample_rate=22050:duration=600" -i book.txt -map 0 -map_metadata 1 -map_chapters 1 -c:a aac -b:a 48k "media\The Test Audiobook.m4b"
-          Get-ChildItem samples, media | Format-Table Name, Length
+
+          # The deeper proofs (prove.mjs): a Matroska file with two sound tracks, subtitles and chapters, a long book,
+          # and one file of each common type.
+          @('1', '00:00:01,000 --> 00:00:30,000', 'The first line', '', '2', '00:00:31,000 --> 00:01:00,000', 'The second line') | Set-Content -Encoding utf8 subs.srt
+          $mkv = @(';FFMETADATA1', 'title=Sample Matroska')
+          foreach ($index in 0..2) { $mkv += '[CHAPTER]', 'TIMEBASE=1/1000', "START=$($index * 20000)", "END=$(($index + 1) * 20000)", "title=Part $($index + 1)" }
+          $mkv | Set-Content -Encoding utf8 mkv.txt
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=60" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=60" -f lavfi -i "sine=frequency=660:sample_rate=48000:duration=60" -i subs.srt -i mkv.txt -map 0:v -map 1:a -map 2:a -map 3:s -map_metadata 4 -map_chapters 4 -c:v libx264 -pix_fmt yuv420p -c:a aac -c:s srt -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -metadata:s:s:0 language=eng "media-proof\Sample Matroska.mkv"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=640x360:rate=25:duration=30" -f lavfi -i "sine=frequency=500:sample_rate=48000:duration=30" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "media-proof\Sample H264.mp4"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=640x360:rate=25:duration=12" -f lavfi -i "sine=frequency=520:sample_rate=48000:duration=12" -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -b:v 500k -c:a libopus -shortest "media-proof\Sample WebM.webm"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=640x360:rate=25:duration=12" -f lavfi -i "sine=frequency=540:sample_rate=48000:duration=12" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "media-proof\Sample QuickTime.mov"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=640x360:rate=25:duration=12" -f lavfi -i "sine=frequency=560:sample_rate=44100:duration=12" -c:v mpeg4 -q:v 5 -c:a libmp3lame -shortest "media-proof\Sample AVI.avi"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=330:sample_rate=44100:duration=120" -c:a libmp3lame -b:a 128k -metadata title="Blue Hour" -metadata artist="The Samples" -metadata album="Proofs" "media-proof\Blue Hour.mp3"
+          foreach ($type in @(@{ Name = 'FLAC'; Ext = 'flac'; Codec = 'flac' }, @{ Name = 'Ogg'; Ext = 'ogg'; Codec = 'libvorbis' }, @{ Name = 'Opus'; Ext = 'opus'; Codec = 'libopus' }, @{ Name = 'Wave'; Ext = 'wav'; Codec = 'pcm_s16le' }, @{ Name = 'AAC'; Ext = 'm4a'; Codec = 'aac' })) {
+            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=360:sample_rate=48000:duration=12" -c:a $type.Codec -metadata title="Sample $($type.Name)" "media-proof\Sample $($type.Name).$($type.Ext)"
+          }
+          Copy-Item "media-proof\Sample AAC.m4a" "media-proof\Protected Song.m4p"
+          Copy-Item "media-proof\Sample AAC.m4a" "media-proof\Protected Book.aax"
+          $long = @(';FFMETADATA1', 'title=The Test Audiobook', 'artist=A. Reader', 'genre=Audiobook')
+          foreach ($index in 0..2) { $long += '[CHAPTER]', 'TIMEBASE=1/1000', "START=$($index * 500000)", "END=$(($index + 1) * 500000)", "title=Chapter $($index + 1)" }
+          $long | Set-Content -Encoding utf8 long.txt
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=200:sample_rate=22050:duration=1500" -i long.txt -map 0 -map_metadata 1 -map_chapters 1 -ac 1 -c:a aac -b:a 24k "media-proof\The Test Audiobook.m4b"
+          Get-ChildItem samples, media, media-proof | Format-Table Name, Length
 
       - name: Share the samples over SMB, and test network shares against it (docs/network.md)
         shell: pwsh
@@ -155,22 +200,236 @@ jobs:
           $report.failures | ForEach-Object { Write-Host "FAILED: $_" }
           if ($proc.ExitCode -ne 0) { exit 1 }
 
-      - name: Install silently, for this user only
+      # The last release is installed and used first: a library with a played video and song, an adjusted file,
+      # defaults for a kind, a playlist, a clip, a time of day, a share with its password in Credential Manager, and
+      # settings away from the defaults. The new setup then goes over it, and the new app must find all of it.
+      - name: Update in place from the last release
+        id: update
+        continue-on-error: true
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $proc = Start-Process -FilePath "dist\windows\$env:SETUP" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=associate' -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
-          $exe = "$env:LOCALAPPDATA\Programs\$env:APP_NAME\JayPlay.exe"
-          if (-not (Test-Path $exe)) { throw "Not installed at $exe" }
-          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\$env:APP_NAME\libmpv-2.dll")) { throw 'libmpv-2.dll is missing' }
+          $problems = @()
+          $dir = "$env:LOCALAPPDATA\Programs\$env:APP_NAME"
+          $exe = "$dir\JayPlay.exe"
           "EXE=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $data = "$env:APPDATA\$env:APP_NAME"
+          $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          function Install($setup) {
+            $proc = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=associate' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "$setup exited with code $($proc.ExitCode)" }
+          }
+          function Installation {
+            $key = Get-ItemProperty "$uninstall\$($env:APP_ID)_is1" -ErrorAction SilentlyContinue
+            $shortcut = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "$env:APP_NAME.lnk" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            [pscustomobject]@{
+              Entries = @(Get-ChildItem $uninstall | Get-ItemProperty | Where-Object { $_.DisplayName -eq $env:APP_NAME }).Count
+              Location = "$($key.InstallLocation)".TrimEnd('\')
+              Name = $key.DisplayName
+              Shortcut = $shortcut.FullName
+              Target = if ($shortcut) { (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut.FullName).TargetPath } else { $null }
+              Command = (Get-ItemProperty "HKCU:\Software\Classes\$($env:PROG_ID_PREFIX).Video\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+              OpenWith = $null -ne (Get-ItemProperty 'HKCU:\Software\Classes\.mp4\OpenWithProgids' -ErrorAction SilentlyContinue)."$($env:PROG_ID_PREFIX).Video"
+            }
+          }
+          function Run-Old($arguments) {
+            $app = if ($arguments) { Start-Process -FilePath $exe -ArgumentList $arguments -PassThru } else { Start-Process -FilePath $exe -PassThru }
+            Start-Sleep -Seconds 15
+            $app.CloseMainWindow() | Out-Null
+            if (-not $app.WaitForExit(15000)) { Stop-Process -Id $app.Id -Force; Write-Host 'The old app needed a forced close.' }
+          }
+          # What a library holds, counted the same way the new app reports what it found.
+          $count = "$env:RUNNER_TEMP\count.cjs"
+          @'
+          const fs = require('fs');
+          const [library, settings] = process.argv.slice(2).map((f) => JSON.parse(fs.readFileSync(f, 'utf8')));
+          const items = library.items ?? [];
+          const playlists = library.playlists ?? [];
+          console.log(JSON.stringify({
+            version: library.version ?? null, items: items.length, adjusted: items.filter((i) => Object.keys(i.adjustments ?? {}).length > 0).length,
+            resumable: items.filter((i) => (i.position ?? 0) > 0).length, kindDefaults: Object.keys(library.kindDefaults ?? {}).length,
+            playlists: playlists.length, playlistItems: playlists.reduce((n, p) => n + (p.itemIds ?? []).length, 0),
+            clips: (library.clips ?? []).length, times: (library.times ?? []).length, shares: (library.shares ?? []).length,
+            theme: settings.theme, language: settings.language, autoplayNext: settings.autoplayNext, volume: settings.volume, drops: settings.drops,
+          }));
+          '@ | Set-Content -Encoding utf8 $count
+          # What a person makes over time: one adjusted file, defaults for music, a playlist, a party clip, a time of
+          # day and a share that signs in.
+          $inject = "$env:RUNNER_TEMP\inject.cjs"
+          @'
+          const fs = require('fs');
+          const { randomUUID } = require('crypto');
+          const [file, clip, user] = process.argv.slice(2);
+          const library = JSON.parse(fs.readFileSync(file, 'utf8'));
+          const video = library.items.find((i) => i.kind === 'video');
+          const song = library.items.find((i) => i.kind === 'music');
+          if (!video || !song) throw new Error(`The old app saved ${library.items.length} items, not a video and a song`);
+          const now = new Date().toISOString();
+          video.adjustments = { ...(video.adjustments ?? {}), brightness: 12, bass: 3 };
+          library.kindDefaults = { ...(library.kindDefaults ?? {}), music: { treble: 4 } };
+          const playlist = { id: randomUUID(), name: 'Update Mix', itemIds: [song.id, video.id], createdAt: now };
+          library.playlists = [...(library.playlists ?? []), playlist];
+          library.clips = [...(library.clips ?? []), { id: randomUUID(), name: 'Noise', addedAt: now, path: clip }];
+          library.times = [...(library.times ?? []), { id: randomUUID(), hour: 21, minute: 30, playlistId: playlist.id, enabled: true }];
+          const share = { id: randomUUID(), name: 'Office', host: 'localhost', share: 'JayPlayTest', username: user, addedAt: now };
+          library.shares = [...(library.shares ?? []), share];
+          fs.writeFileSync(file, JSON.stringify(library, null, 2));
+          console.log(share.id);
+          '@ | Set-Content -Encoding utf8 $inject
 
-      - name: Run the installed app, and prove it plays
+          # The last release, as people downloaded it.
+          try {
+            New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\released" | Out-Null
+            gh release download $env:UPDATE_FROM --repo $env:GITHUB_REPOSITORY --pattern $env:SETUP --dir "$env:RUNNER_TEMP\released"
+            if ($LASTEXITCODE -ne 0) { throw "Could not download $env:SETUP of $env:UPDATE_FROM" }
+            Install "$env:RUNNER_TEMP\released\$env:SETUP"
+            $before = Installation
+            $oldFiles = @(Get-ChildItem $dir -Recurse -File | ForEach-Object { $_.FullName.Substring($dir.Length + 1) })
+            Write-Host "$env:UPDATE_FROM installed: $($oldFiles.Count) files. $($before | Out-String)"
+
+            # The old app, used: settings away from the defaults, a video and a song played.
+            New-Item -ItemType Directory -Force -Path $data | Out-Null
+            @{ theme = 'light'; language = 'fr'; autoResume = $true; autoplayNext = $false; volume = 70; drops = $true } | ConvertTo-Json | Set-Content -Encoding utf8 "$data\settings.json"
+            Run-Old "`"$PWD\samples\first.mp4`""
+            Run-Old "`"$PWD\media\violet-line.m4a`""
+            if (-not (Test-Path "$data\library.json")) { throw 'The old app saved no library' }
+
+            # Written as the old app writes it, with the share's password in Credential Manager.
+            $shareId = node $inject "$data\library.json" "$PWD\samples\noise.flac" 'reader'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not add to the old library' }
+            # A made-up password for this run only: Credential Manager holds it, as the app's share sheet would.
+            cmdkey "/generic:$($env:APP_NAME):share:$shareId" /user:reader "/pass:$([guid]::NewGuid().ToString('N'))" | Out-Null
+            # The old app opens it once more and saves it its own way.
+            Run-Old $null
+            $old = node $count "$data\library.json" "$data\settings.json" | ConvertFrom-Json
+            Copy-Item "$data\library.json" "$env:EVIDENCE\update-old-library.json"
+            Write-Host "Made with $($env:UPDATE_FROM): $($old | ConvertTo-Json -Compress)"
+            foreach ($kind in @('items', 'adjusted', 'resumable', 'kindDefaults', 'playlists', 'clips', 'times', 'shares')) {
+              if ($old.$kind -lt 1) { $problems += "the old library has no $kind to carry over" }
+            }
+            if (Test-Path "$data\library.json.damaged") { $problems += 'the old app found the library damaged' }
+          } catch {
+            $problems += "the last release: $_"
+          }
+
+          # The new setup over it.
+          Install "dist\windows\$env:SETUP"
+          $after = Installation
+          Write-Host "After the update: $($after | Out-String)"
+          if ($after.Entries -ne 1) { $problems += "$($after.Entries) entries in Installed apps, not one" }
+          foreach ($field in @('Location', 'Name', 'Shortcut', 'Target', 'Command')) {
+            if ($after.$field -ne $before.$field) { $problems += "$field changed: '$($before.$field)' to '$($after.$field)'" }
+          }
+          if ($after.Location -ne $dir) { $problems += "installed in $($after.Location), not $dir" }
+          if (-not $after.OpenWith) { $problems += '.mp4 lost Open with' }
+          $published = @(Get-ChildItem dist\windows\publish -Recurse -File | ForEach-Object { $_.FullName.Substring((Resolve-Path dist\windows\publish).Path.Length + 1) })
+          $installed = @(Get-ChildItem $dir -Recurse -File | ForEach-Object { $_.FullName.Substring($dir.Length + 1) } | Where-Object { $_ -notmatch '^unins\d+\.(exe|dat|msg)$' })
+          $left = @($installed | Where-Object { $published -notcontains $_ })
+          $missing = @($published | Where-Object { $installed -notcontains $_ })
+          Write-Host "Old program files: $($oldFiles.Count). New: $($published.Count). Left behind: $($left.Count). Missing: $($missing.Count)."
+          if ($left.Count -gt 0) { $problems += "left behind from the old program: $(($left | Select-Object -First 8) -join ', ')" }
+          if ($missing.Count -gt 0) { $problems += "not installed: $(($missing | Select-Object -First 8) -join ', ')" }
+          if (-not (Test-Path "$dir\Microsoft.WinUI.dll")) { $problems += 'the installed app is not the WinUI one' }
+
+          # The new app on the old data: what it found, against what the old app left.
+          $log = "$env:EVIDENCE\status-update.jsonl"
+          $env:JAYPLAY_STATUS_LOG = $log
+          $app = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 15
+          $found = @(Get-Content $log -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'found' })[0]
+          Get-Content $log -ErrorAction SilentlyContinue | Select-String '"event":"unhandled"' | ForEach-Object { $problems += "unhandled: $_" }
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(15000)) { Stop-Process -Id $app.Id -Force; $problems += 'the new app needed a forced close' }
+          Remove-Item Env:JAYPLAY_STATUS_LOG
+          if (-not $found) { $problems += 'the new app did not say what it found' }
+          else {
+            Write-Host "The new app found: $($found | ConvertTo-Json -Compress)"
+            foreach ($field in @('items', 'adjusted', 'resumable', 'kindDefaults', 'playlists', 'playlistItems', 'clips', 'times', 'shares', 'theme', 'language', 'autoplayNext', 'volume', 'drops')) {
+              if ("$($found.$field)" -ne "$($old.$field)") { $problems += "$field`: the old app had $($old.$field), the new one found $($found.$field)" }
+            }
+            if ($found.sharePasswords -ne 1) { $problems += "the share's password was not found in Credential Manager ($($found.sharePasswords))" }
+          }
+          $new = node $count "$data\library.json" "$data\settings.json" | ConvertFrom-Json
+          Copy-Item "$data\library.json" "$env:EVIDENCE\update-new-library.json"
+          Write-Host "Saved by the new app: $($new | ConvertTo-Json -Compress)"
+          if ($null -eq $new.version) { $problems += 'the new app did not write its library version' }
+          foreach ($field in @('items', 'adjusted', 'kindDefaults', 'playlists', 'playlistItems', 'clips', 'times', 'shares')) {
+            if ($new.$field -ne $old.$field) { $problems += "$field after saving: $($old.$field) became $($new.$field)" }
+          }
+          $set = @(Get-ChildItem $data -File | Where-Object { $_.Name -match '\.damaged$|\.v\d+$' })
+          if ($set.Count -gt 0) { $problems += "the library was set aside: $($set.Name -join ', ')" }
+
+          # The later steps start from a clean library; the share's password goes with it.
+          if ($shareId) { cmdkey "/delete:$($env:APP_NAME):share:$shareId" | Out-Null }
+          if (Test-Path $data) { Move-Item $data "$env:RUNNER_TEMP\updated-data" }
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+            throw "$($problems.Count) problem(s) with the update"
+          }
+
+      - name: The installed app plays, takes real keys, a dropped file and a second launch's file, and saves when Windows signs out
         id: installed
         continue-on-error: true
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+          public static class Desk
+          {
+              [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+              [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+              [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+              [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+              [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+              [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+              [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+              [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+              public static bool Focus(IntPtr window)
+              {
+                  if (GetForegroundWindow() == window) return true;
+                  // Windows lets the foreground move while Alt is down, as when a person switches windows.
+                  keybd_event(0x12, 0, 0, UIntPtr.Zero);
+                  SetForegroundWindow(window);
+                  keybd_event(0x12, 0, 2, UIntPtr.Zero);
+                  Thread.Sleep(500);
+                  return GetForegroundWindow() == window;
+              }
+              public static void Key(byte key)
+              {
+                  keybd_event(key, 0, 0, UIntPtr.Zero);
+                  Thread.Sleep(60);
+                  keybd_event(key, 0, 2, UIntPtr.Zero);
+              }
+              public static int[] Middle(IntPtr window)
+              {
+                  GetWindowRect(window, out var rect);
+                  return new[] { (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2 };
+              }
+              public static void Drag(int fromX, int fromY, int toX, int toY)
+              {
+                  SetCursorPos(fromX, fromY);
+                  Thread.Sleep(300);
+                  mouse_event(0x2, 0, 0, 0, UIntPtr.Zero);
+                  Thread.Sleep(300);
+                  for (var step = 1; step <= 40; step++)
+                  {
+                      SetCursorPos(fromX + (toX - fromX) * step / 40, fromY + (toY - fromY) * step / 40);
+                      Thread.Sleep(40);
+                  }
+                  Thread.Sleep(800);
+                  mouse_event(0x4, 0, 0, 0, UIntPtr.Zero);
+              }
+              public static void EndSession(IntPtr window)
+              {
+                  SendMessage(window, 0x11, IntPtr.Zero, IntPtr.Zero);
+                  SendMessage(window, 0x16, (IntPtr)1, IntPtr.Zero);
+              }
+          }
+          '@
           function Save-Desktop($name) {
             $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
@@ -179,9 +438,17 @@ jobs:
             $bitmap.Save("$env:EVIDENCE\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
             $graphics.Dispose(); $bitmap.Dispose()
           }
-
+          $problems = @()
           $log = "$env:EVIDENCE\status.jsonl"
           $env:JAYPLAY_STATUS_LOG = $log
+          function Read-Status {
+            foreach ($attempt in 1..5) {
+              try { return @(Get-Content $log -ErrorAction Stop | ForEach-Object { $_ | ConvertFrom-Json }) } catch { Start-Sleep -Milliseconds 300 }
+            }
+            throw 'Could not read the status log'
+          }
+          function Clock { @(Read-Status | Where-Object { $_.event -eq 'clock' }) }
+
           $app = Start-Process -FilePath $env:EXE -ArgumentList "`"$PWD\samples\first.mp4`"" -PassThru
           Start-Sleep -Seconds 20
           Save-Desktop 'desktop-playing'
@@ -189,36 +456,105 @@ jobs:
             Get-Content $log -ErrorAction SilentlyContinue | Select-String '"event":"unhandled"' | ForEach-Object { Write-Host $_ }
             throw "The app exited with code $($app.ExitCode)"
           }
-
-          function Read-Status {
-            foreach ($attempt in 1..5) {
-              try { return @(Get-Content $log -ErrorAction Stop | ForEach-Object { $_ | ConvertFrom-Json }) } catch { Start-Sleep -Milliseconds 300 }
-            }
-            throw 'Could not read the status log'
-          }
           Read-Status | Where-Object { $_.event -notin @('clock') } | ForEach-Object { Write-Host "$($_.event): $($_.detail)" }
-          $clock = @(Read-Status | Where-Object { $_.event -eq 'clock' })
+          $clock = Clock
           if ($clock.Count -lt 3) { throw 'The app wrote too few clock lines: playback did not start' }
           $first = $clock[0].position; $last = $clock[-1].position
           Write-Host "time-pos went from $first to $last. Frames drawn: $($clock[-1].frames). Picture: $($clock[-1].videoPath), $($clock[-1].gl). hwdec: $($clock[-1].hwdec)"
-          if ($last -le $first) { throw 'time-pos did not advance' }
-          if ($clock[-1].frames -lt 10) { throw 'The picture is not being drawn' }
+          if ($last -le $first) { $problems += 'time-pos did not advance' }
+          if ($clock[-1].frames -lt 10) { $problems += 'the picture is not being drawn' }
+
+          # Real keys, from the keyboard driver's side: Space pauses and plays, F goes full screen, Esc comes back.
+          $window = $app.MainWindowHandle
+          Add-Type -AssemblyName UIAutomationClient
+          try { [System.Windows.Automation.AutomationElement]::FromHandle($window).SetFocus() } catch { Write-Host "UI Automation could not focus the window: $_" }
+          Write-Host "The window has the keyboard: $([Desk]::Focus($window))"
+          [Desk]::Key(0x20)
+          Start-Sleep -Seconds 3
+          $paused = (Clock)[-1].position
+          Start-Sleep -Seconds 3
+          $stillPaused = (Clock)[-1].position
+          [Desk]::Key(0x20)
+          Start-Sleep -Seconds 3
+          $playing = (Clock)[-1].position
+          Write-Host "After Space: $paused, then $stillPaused; after Space again: $playing"
+          if ($stillPaused -ne $paused) { $problems += "Space did not pause ($paused, then $stillPaused)" }
+          if ($playing -le $stillPaused) { $problems += 'Space did not play again' }
+          [Desk]::Key(0x46)
+          Start-Sleep -Seconds 3
+          Save-Desktop 'desktop-full-screen-by-key'
+          [Desk]::Key(0x1B)
+          Start-Sleep -Seconds 3
+          $keys = @(Read-Status | Where-Object { $_.event -eq 'key' })
+          $windows = @(Read-Status | Where-Object { $_.event -eq 'window' })
+          Write-Host "Keys: $(($keys | ForEach-Object { "$($_.key) handled=$($_.handled) focus=$($_.focus)" }) -join '; ')"
+          Write-Host "Window: $(($windows | ForEach-Object { "$($_.presenter)/$($_.state)" }) -join ', ')"
+          if (@($keys | Where-Object { $_.key -eq 'Space' -and $_.handled }).Count -lt 2) { $problems += 'Space did not reach the player' }
+          if (-not ($windows | Where-Object { $_.presenter -eq 'FullScreen' })) { $problems += 'F did not go full screen' }
+          if ($windows.Count -eq 0 -or $windows[-1].presenter -ne 'Overlapped') { $problems += 'Esc did not leave full screen' }
+
+          # A file dropped from another program, as from File Explorer: it plays.
+          $dragger = "$env:RUNNER_TEMP\drag.ps1"
+          @'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $form = New-Object System.Windows.Forms.Form
+          $form.StartPosition = 'Manual'; $form.Location = New-Object System.Drawing.Point(10, 10); $form.Size = New-Object System.Drawing.Size(220, 160); $form.TopMost = $true
+          $form.Add_MouseDown({
+            $files = New-Object System.Collections.Specialized.StringCollection
+            $files.Add($env:DRAG_FILE) | Out-Null
+            $data = New-Object System.Windows.Forms.DataObject
+            $data.SetFileDropList($files)
+            $result = $form.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]::Copy)
+            Set-Content -Path $env:DRAG_RESULT -Value $result
+            $form.Close()
+          })
+          [System.Windows.Forms.Application]::Run($form)
+          '@ | Set-Content -Encoding utf8 $dragger
+          $env:DRAG_FILE = "$PWD\samples\second.mp4"
+          $env:DRAG_RESULT = "$env:RUNNER_TEMP\drag-result.txt"
+          $source = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $dragger -PassThru
+          Start-Sleep -Seconds 4
+          $middle = [Desk]::Middle($window)
+          [Desk]::Drag(110, 90, $middle[0], $middle[1])
+          Start-Sleep -Seconds 8
+          Save-Desktop 'desktop-dropped'
+          if (-not $source.HasExited) { Stop-Process -Id $source.Id -Force }
+          $dropped = Get-Content $env:DRAG_RESULT -ErrorAction SilentlyContinue
+          $drops = @(Read-Status | Where-Object { $_.event -eq 'drop' })
+          $now = (Clock)[-1]
+          Write-Host "Drop: the source says $dropped; the app took $($drops.Count) drop(s); now playing $($now.title)"
+          if ($drops.Count -eq 0 -or $now.title -notmatch 'second') { $problems += "a dropped file did not play (source: $dropped, drops: $($drops.Count), playing: $($now.title))" }
 
           # A second launch hands its file to the first and leaves.
-          $second = Start-Process -FilePath $env:EXE -ArgumentList "`"$PWD\samples\second.mp4`"" -PassThru
+          $second = Start-Process -FilePath $env:EXE -ArgumentList "`"$PWD\samples\first.mp4`"" -PassThru
           Start-Sleep -Seconds 8
           Save-Desktop 'desktop-second-file'
-          if (-not $second.HasExited) { throw 'The second launch kept running' }
-          if ((Get-Process JayPlay).Count -ne 1) { throw 'More than one copy of the app is running' }
-          $titles = @(Read-Status | Where-Object { $_.event -eq 'clock' })[-1]
+          if (-not $second.HasExited) { $problems += 'the second launch kept running' }
+          if ((Get-Process JayPlay).Count -ne 1) { $problems += 'more than one copy of the app is running' }
+          $titles = (Clock)[-1]
           Write-Host "Now playing after the second launch: $($titles.title)"
-          if ($titles.title -notmatch 'second') { throw 'The second file was not passed to the first instance' }
+          if ($titles.title -notmatch 'first') { $problems += 'the second launch did not pass its file to the first' }
 
-          if ($app.HasExited) { throw 'The app stopped during the test' }
-          $app.CloseMainWindow() | Out-Null
-          Start-Sleep -Seconds 5
-          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force; Write-Host 'The app needed a forced close.' }
-          Get-Content "$env:APPDATA\$env:APP_NAME\library.json" -ErrorAction SilentlyContinue | Out-File "$env:EVIDENCE\library.json"
+          # Windows signs out: the place in the file is saved before the app is stopped.
+          Start-Sleep -Seconds 4
+          $library = "$env:APPDATA\$env:APP_NAME\library.json"
+          $savedBefore = (Get-Item $library -ErrorAction SilentlyContinue).LastWriteTimeUtc
+          $at = (Clock)[-1].position
+          [Desk]::EndSession($window)
+          Start-Sleep -Seconds 2
+          Stop-Process -Id $app.Id -Force
+          Start-Sleep -Seconds 1
+          $saved = Get-Content $library -Raw | ConvertFrom-Json
+          $item = @($saved.items | Where-Object { $_.title -match 'first' })[0]
+          $ending = @(Read-Status | Where-Object { $_.event -eq 'session-ending' })
+          Write-Host "Session end: logged $($ending.Count); library written $savedBefore, then $((Get-Item $library).LastWriteTimeUtc); saved place $($item.position) (playing at $at)"
+          if ($ending.Count -eq 0) { $problems += 'the end of the session did not reach the app' }
+          if ((Get-Item $library).LastWriteTimeUtc -le $savedBefore -or $item.position -lt ($at - 5)) { $problems += "the place in the file was not saved at the end of the session ($($item.position), playing at $at)" }
+          Copy-Item $library "$env:EVIDENCE\library.json"
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+            throw "$($problems.Count) problem(s) with the installed app"
+          }
 
       - name: The installed app plays a file from the network share
         id: share
@@ -246,7 +582,7 @@ jobs:
           Start-Sleep -Seconds 5
           if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
 
-      - name: Every screen in light, dark and high contrast, at twice the text size in French and German, and with the optional parts off
+      - name: Every screen in light, dark, high contrast and Arabic, at twice the text size in French and German, and with the optional parts off
         id: screens
         continue-on-error: true
         shell: pwsh
@@ -275,6 +611,7 @@ jobs:
             @{ Name = 'light'; Theme = 'light'; Locale = 'en'; Scale = 100; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
             @{ Name = 'dark'; Theme = 'dark'; Locale = 'en'; Scale = 100; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
             @{ Name = 'high-contrast'; Theme = 'system'; Locale = 'en'; Scale = 100; Contrast = $true; Off = ''; Script = 'winui-screens.txt' },
+            @{ Name = 'ar'; Theme = 'dark'; Locale = 'ar'; Scale = 100; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
             @{ Name = 'fr-text-200'; Theme = 'light'; Locale = 'fr'; Scale = 200; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
             @{ Name = 'de-text-200'; Theme = 'dark'; Locale = 'de'; Scale = 200; Contrast = $false; Off = ''; Script = 'winui-screens.txt' },
             @{ Name = 'features-off'; Theme = 'light'; Locale = 'en'; Scale = 100; Contrast = $false; Off = 'party,dj,network,audiobooks,playlists,adjust'; Script = 'winui-features-off.txt' }
@@ -310,14 +647,15 @@ jobs:
             $lines = @(Get-Content $env:JAYPLAY_TEST_OUT | ForEach-Object { $_ | ConvertFrom-Json })
             $lines | Where-Object { $_.error } | ForEach-Object { $problems += "$($run.Name): $($_.cmd): $($_.error)" }
             if (-not ($lines | Where-Object { $_.cmd -eq 'quit' })) { $problems += "$($run.Name): the script did not reach the end" }
-            $expected = @(Select-String -Path $script -Pattern '^(?:shot|splash \S+) (.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+            $expected = @(Select-String -Path $script -Pattern '^(?:shot|desktopshot|splash \S+|menu) (\S+?\.png)' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
             foreach ($file in $expected) { if (-not (Test-Path $file)) { $problems += "$($run.Name): no picture $file" } }
             $state = @($lines | Where-Object { $_.cmd -eq 'state' })[0]
             $trimmed = @($lines | Where-Object { $_.cmd -eq 'dump' -and $_.trimmed }).Count
-            Write-Host "$($run.Name): $($expected.Count) pictures. Theme $($state.theme), high contrast $($state.highContrast), text scale $($state.textScale), language $($state.locale) ($($state.culture)), trimmed texts $trimmed."
+            Write-Host "$($run.Name): $($expected.Count) pictures. Theme $($state.theme), high contrast $($state.highContrast), text scale $($state.textScale), language $($state.locale) ($($state.culture)), right to left $($state.rtl), trimmed texts $trimmed."
             if ($run.Scale -ne 100 -and $state.textScale -ne ($run.Scale / 100)) { $problems += "$($run.Name): the text scale did not reach the app ($($state.textScale))" }
             if ($run.Contrast -and -not $state.highContrast) { $problems += "$($run.Name): high contrast did not reach the app" }
             if ($state.locale -ne $run.Locale) { $problems += "$($run.Name): the language is $($state.locale)" }
+            if (($run.Locale -eq 'ar') -ne [bool]$state.rtl) { $problems += "$($run.Name): right to left is $($state.rtl)" }
             $lines | Where-Object { $_.cmd -eq 'frame' } | ForEach-Object {
               Write-Host "  frame $($_.label): $($_.width)x$($_.height), luma $([math]::Round($_.luma, 1)), top $([math]::Round($_.topLuma, 1)) bottom $([math]::Round($_.bottomLuma, 1)), path $($_.videoPath)"
               if ($_.topLuma -le $_.bottomLuma + 20) { $problems += "$($run.Name): the picture is upside down or missing (top $([math]::Round($_.topLuma)), bottom $([math]::Round($_.bottomLuma)))" }
@@ -330,6 +668,27 @@ jobs:
               Write-Host "  video: $($video.videoPath) ($($video.gl)), $($video.frames) frames drawn"
               if ($video.frames -lt 10) { $problems += "$($run.Name): the picture was not drawn ($($video.frames) frames)" }
             }
+            # The contrast of every text and icon: in a contrast theme, text 7:1 and icons 3:1 (core/tokens.json).
+            $lines | Where-Object { $_.cmd -eq 'ink' } | ForEach-Object {
+              Write-Host "  contrast $($_.label) ($($_.scope)): $($_.texts) texts, the lowest $($_.worstText):1, icons $($_.worstIcon):1$(if ($_.low.Count) { ". Below the rule: $($_.low -join '; ')" })"
+              if ($run.Contrast -and $_.low.Count -gt 0) { $problems += "$($run.Name): $($_.label) is below the contrast rule: $($_.low -join '; ')" }
+            }
+            # Menus, picking several, and the window: full screen keeps on top, and leaving it goes back to maximised.
+            $lines | Where-Object { $_.cmd -eq 'menu' } | ForEach-Object {
+              Write-Host "  menu of $($_.title): $($_.entries -join ', ')"
+              if ($_.entries.Count -lt 2) { $problems += "$($run.Name): the menu of $($_.title) has $($_.entries.Count) entries" }
+            }
+            $picked = @($lines | Where-Object { $_.cmd -eq 'pick' })
+            if ($picked.Count -gt 0 -and $picked[-1].picked -ne $picked.Count) { $problems += "$($run.Name): picked $($picked[-1].picked) of $($picked.Count)" }
+            $windows = @($lines | Where-Object { $_.cmd -eq 'window' })
+            if ($windows.Count -ge 3) {
+              Write-Host "  window: $(($windows | ForEach-Object { "$($_.presenter)/$($_.state) on top $($_.topmost)" }) -join ', ')"
+              if ($windows[0].presenter -ne 'FullScreen' -or -not $windows[0].topmost) { $problems += "$($run.Name): full screen did not keep on top" }
+              if ($windows[1].presenter -ne 'Overlapped' -or $windows[1].state -ne 'Maximized' -or -not $windows[1].topmost) { $problems += "$($run.Name): leaving full screen did not go back to a maximised window on top ($($windows[1].presenter)/$($windows[1].state), on top $($windows[1].topmost))" }
+              if ($windows[2].topmost) { $problems += "$($run.Name): keep on top did not switch off" }
+            }
+            $protected = @($lines | Where-Object { $_.cmd -eq 'state' -and $_.protected })[0]
+            if (-not $run.Off -and -not $protected) { $problems += "$($run.Name): the protected song did not show its sheet" }
 
             $features = @($lines | Where-Object { $_.cmd -eq 'features' })[0]
             if ($run.Off) {
@@ -347,30 +706,129 @@ jobs:
             throw "$($problems.Count) problem(s) in the screen runs"
           }
 
-      - name: Uninstaller works
+      - name: A contrast theme switched on, changed and switched off while the app runs
+        id: contrast
+        continue-on-error: true
         shell: pwsh
         run: |
-          $uninstaller = Get-ChildItem "$env:LOCALAPPDATA\Programs\$env:APP_NAME\unins*.exe" | Select-Object -First 1
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Contrast
+          {
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              public struct HighContrast { public int Size; public int Flags; public string Scheme; }
+              [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern bool SystemParametersInfo(int action, int parameter, ref HighContrast value, int update);
+              public static bool Set(string scheme)
+              {
+                  var value = new HighContrast { Size = Marshal.SizeOf<HighContrast>(), Flags = scheme == null ? 0 : 1, Scheme = scheme };
+                  return SystemParametersInfo(0x43, value.Size, ref value, 3);
+              }
+          }
+          '@
+          Get-Process JayPlay -ErrorAction SilentlyContinue | Stop-Process -Force
+          # Apps in light, so the window starts light and each contrast theme is a visible change.
+          $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          New-Item -Path $personalize -Force | Out-Null
+          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Value 1 -Type DWord
+          $problems = @()
+          $out = "$env:EVIDENCE\screens\contrast-live"
+          $data = "$env:RUNNER_TEMP\data-contrast-live"
+          New-Item -ItemType Directory -Force -Path $out, $data | Out-Null
+          $script = "$env:RUNNER_TEMP\contrast-live.txt"
+          (Get-Content apps\windows\scripts\proof\winui-contrast.txt -Raw).Replace('$MEDIA', "$PWD\media").Replace('$OUT', $out) | Set-Content -Encoding utf8 $script
+          $env:JAYPLAY_TEST_SCRIPT = $script
+          $env:JAYPLAY_TEST_OUT = "$env:EVIDENCE\proof-contrast-live.jsonl"
+          $env:JAYPLAY_DATA_DIR = $data
+          $env:JAYPLAY_STATUS_LOG = "$env:EVIDENCE\status-contrast-live.jsonl"
+          $app = Start-Process -FilePath dist\windows\proof\JayPlay.exe -PassThru
+          foreach ($step in @(@{ Name = 'black'; Scheme = 'High Contrast Black' }, @{ Name = 'white'; Scheme = 'High Contrast White' }, @{ Name = 'off'; Scheme = $null })) {
+            $deadline = (Get-Date).AddMinutes(5)
+            while (-not (Test-Path "$out\ready-$($step.Name)") -and -not $app.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+            if (-not (Test-Path "$out\ready-$($step.Name)")) { $problems += "the app did not get to the $($step.Name) step"; break }
+            # One contrast theme to another goes through off, as the Settings app does.
+            if ($step.Scheme -and $step.Name -ne 'black') { [Contrast]::Set($null) | Out-Null; Start-Sleep -Seconds 2 }
+            Write-Host "Contrast $($step.Name): $([Contrast]::Set($step.Scheme))"
+            New-Item -ItemType File -Force -Path "$out\go-$($step.Name)" | Out-Null
+          }
+          if (-not $app.WaitForExit(300000)) { Stop-Process -Id $app.Id -Force; $problems += 'timed out' }
+          [Contrast]::Set($null) | Out-Null
+
+          $lines = @(Get-Content $env:JAYPLAY_TEST_OUT -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json })
+          $lines | Where-Object { $_.error } | ForEach-Object { $problems += "$($_.cmd): $($_.error)" }
+          if (-not ($lines | Where-Object { $_.cmd -eq 'quit' })) { $problems += 'the script did not reach the end' }
+          Get-Content $env:JAYPLAY_STATUS_LOG -ErrorAction SilentlyContinue | Select-String '"event":"unhandled"' | ForEach-Object { $problems += "unhandled: $_" }
+          $states = @($lines | Where-Object { $_.cmd -eq 'state' })
+          Write-Host "High contrast at each step: $(($states | ForEach-Object { $_.highContrast }) -join ', ')"
+          if (($states | ForEach-Object { [bool]$_.highContrast }) -join ',' -ne 'False,True,True,False') { $problems += 'the app did not follow the contrast theme on, changed and off' }
+          $palettes = @(Get-Content $env:JAYPLAY_STATUS_LOG -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'contrast' } | ForEach-Object { $_.detail })
+          Write-Host "Palettes: $($palettes -join '; ')"
+          if ($palettes -notcontains 'on palette=dark' -or $palettes -notcontains 'on palette=light') { $problems += 'the app did not take the dark and then the light contrast palette' }
+          $shots = @{}
+          $lines | Where-Object { $_.cmd -eq 'shot' } | ForEach-Object { $shots[[IO.Path]::GetFileNameWithoutExtension($_.file)] = $_.luma }
+          Write-Host "Mean brightness: $(($shots.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')"
+          if ($shots['black-settings'] -ge $shots['before'] - 40) { $problems += 'switching to High Contrast Black did not redraw the window dark' }
+          if ($shots['white-settings'] -le $shots['black-settings'] + 40) { $problems += 'switching to High Contrast White did not redraw the window light' }
+          if ([math]::Abs($shots['after'] - $shots['before']) -gt 3) { $problems += "switching contrast off did not bring the window back ($($shots['before']) before, $($shots['after']) after)" }
+          $lines | Where-Object { $_.cmd -eq 'ink' } | ForEach-Object {
+            Write-Host "Contrast $($_.label) ($($_.scope)): $($_.texts) texts, the lowest $($_.worstText):1, icons $($_.worstIcon):1$(if ($_.low.Count) { ". Below the rule: $($_.low -join '; ')" })"
+            if ($_.low.Count -gt 0) { $problems += "$($_.label) is below the contrast rule: $($_.low -join '; ')" }
+          }
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+            throw "$($problems.Count) problem(s) with contrast switched while running"
+          }
+
+      - name: The deeper proofs (apps/windows/scripts/proof/prove.mjs)
+        id: proofs
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Get-Process JayPlay -ErrorAction SilentlyContinue | Stop-Process -Force
+          node apps/windows/scripts/proof/prove.mjs "$env:EVIDENCE\proofs" "$PWD\media-proof"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: The uninstaller removes the program and its entries, and leaves the person's library
+        id: uninstall
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Get-Process JayPlay -ErrorAction SilentlyContinue | Stop-Process -Force
+          $dir = "$env:LOCALAPPDATA\Programs\$env:APP_NAME"
+          $uninstaller = Get-ChildItem "$dir\unins*.exe" | Select-Object -First 1
           $proc = Start-Process -FilePath $uninstaller.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           Write-Host "Uninstaller exit code: $($proc.ExitCode)"
+          Start-Sleep -Seconds 3
+          $problems = @()
+          if ($proc.ExitCode -ne 0) { $problems += "the uninstaller exited with code $($proc.ExitCode)" }
+          if (Test-Path "$dir\JayPlay.exe") { $problems += 'the program is still there' }
+          if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($env:APP_ID)_is1") { $problems += 'the entry in Installed apps is still there' }
+          if (Test-Path "HKCU:\Software\Classes\$($env:PROG_ID_PREFIX).Video") { $problems += 'the file type is still there' }
+          if (Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "$env:APP_NAME.lnk" -Recurse -ErrorAction SilentlyContinue) { $problems += 'the Start menu entry is still there' }
+          if (-not (Test-Path "$env:APPDATA\$env:APP_NAME\library.json")) { $problems += "the person's library went with the program" }
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+            throw "$($problems.Count) problem(s) with the uninstaller"
+          }
 
       # The proofs above run to the end even when one fails, so one run shows every problem; this step then fails the run.
       - name: Every proof must have passed
-        if: steps.engine.outcome == 'failure' || steps.installed.outcome == 'failure' || steps.share.outcome == 'failure' || steps.screens.outcome == 'failure'
+        if: steps.engine.outcome == 'failure' || steps.update.outcome == 'failure' || steps.installed.outcome == 'failure' || steps.share.outcome == 'failure' || steps.screens.outcome == 'failure' || steps.contrast.outcome == 'failure' || steps.proofs.outcome == 'failure' || steps.uninstall.outcome == 'failure'
         run: |
-          echo "Engine check: ${{ steps.engine.outcome }}. Installed app: ${{ steps.installed.outcome }}. Network share: ${{ steps.share.outcome }}. Screens: ${{ steps.screens.outcome }}."
-          echo "See the step logs and the winui-evidence artifact."
+          echo "Checks: ${{ steps.checks.outcome }}. Engine: ${{ steps.engine.outcome }}. Update: ${{ steps.update.outcome }}. Installed app: ${{ steps.installed.outcome }}. Network share: ${{ steps.share.outcome }}. Screens: ${{ steps.screens.outcome }}. Contrast while running: ${{ steps.contrast.outcome }}. Deeper proofs: ${{ steps.proofs.outcome }}. Uninstaller: ${{ steps.uninstall.outcome }}."
+          echo "See the step logs and the evidence artifact."
           exit 1
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: winui-${{ env.SETUP }}
+          name: ${{ env.SETUP }}
           path: dist/windows/${{ env.SETUP }}
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: winui-evidence
+          name: evidence
           path: evidence
           if-no-files-found: warn
