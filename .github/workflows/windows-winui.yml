@@ -522,6 +522,7 @@ jobs:
           using System.ComponentModel;
           using System.Runtime.InteropServices;
           using System.Text;
+          using System.Threading;
           public static class Desktop
           {
               [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -561,7 +562,6 @@ jobs:
                   return started.ProcessId;
               }
           }
-          using System.Threading;
           public static class Mouse
           {
               [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
